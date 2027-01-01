@@ -1,0 +1,44 @@
+name: Filmliste bauen
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: filmliste
+
+jobs:
+  bauen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Alten Stand holen
+        run: |
+          mkdir -p daten
+          if git fetch --depth 1 origin daten; then
+            git archive FETCH_HEAD | tar -x -C daten
+          fi
+
+      - name: Liste bauen
+        env:
+          TMDB_KEY: ${{ secrets.TMDB_KEY }}
+          PYTHONUNBUFFERED: "1"
+        run: python3 liste_bauen.py daten
+
+      - name: Liste speichern
+        env:
+          ZUGANG: ${{ github.token }}
+        run: |
+          cd daten
+          git init -q -b daten
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -qm "Stand $(date -u +%F)"
+          git push -qf "https://x-access-token:${ZUGANG}@github.com/${GITHUB_REPOSITORY}.git" daten
