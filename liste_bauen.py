@@ -6,7 +6,9 @@ import gzip
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -168,10 +170,11 @@ def aus_karte(art, karte):
 
 
 def naechste_seite(daten):
-    for _, element in finde(daten, ("continuationItemRenderer",)):
-        befehl = erster(element, "continuationCommand")
-        if befehl and befehl.get("token"):
-            return befehl["token"]
+    for _, element in finde(daten, ("continuationItemRenderer", "continuationItemViewModel")):
+        for _, befehl in finde(element, ("continuationCommand",)):
+            innen = befehl if befehl.get("token") else erster(befehl, "continuationCommand")
+            if innen and innen.get("token"):
+                return innen["token"]
     return None
 
 
@@ -430,7 +433,13 @@ def kanaele_lesen(urls, melde, abgebrochen):
             speicher.protokoll("Kanal %s: %s" % (url, problem))
         else:
             name, videos = ergebnis
-            roh[url] = {"name": name, "videos": videos}
+            alt = roh.get(url, {}).get("videos", [])
+            if len(videos) <= 30 and len(alt) >= 90:
+                fehler.append(url)
+                speicher.protokoll("Kanal %s: nur %d statt %d Videos, alter Stand bleibt"
+                                   % (url, len(videos), len(alt)))
+            else:
+                roh[url] = {"name": name, "videos": videos}
         melde(int(nummer * 40 / len(urls)), "Kanäle lesen: %d von %d" % (nummer, len(urls)))
 
     melde(0, "Kanäle lesen ...")
@@ -570,7 +579,71 @@ def bauen(alle, aktive, key, mindestens, mit_beschreibung, melde, abgebrochen):
     melde(99, "Liste speichern ...")
     return filme_bauen(gruppen, cache, beschreibungen), fehler, tmdb_ok
 
-youtube = types.SimpleNamespace(kanal_videos=kanal_videos, beschreibung=beschreibung)
+BERICHT = {}
+
+
+def ytdlp_holen():
+    try:
+        import yt_dlp
+        return
+    except ImportError:
+        pass
+    ziel = tempfile.mkdtemp()
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages",
+                        "--target", ziel, "yt-dlp"], check=True, timeout=600)
+        sys.path.insert(0, ziel)
+    except (OSError, subprocess.SubprocessError) as problem:
+        print("Hinweis: yt-dlp nicht installiert: %s" % problem)
+
+
+def mit_ytdlp(url, mindestens):
+    import yt_dlp
+    optionen = {"quiet": True, "no_warnings": True, "extract_flat": True,
+                "extractor_args": {"youtube": {"lang": ["de"]}}}
+    with yt_dlp.YoutubeDL(optionen) as ydl:
+        info = ydl.extract_info(url + "/videos", download=False)
+    eintraege = list(info.get("entries") or [])
+    if not eintraege:
+        raise RuntimeError("Keine Videos gelesen")
+    videos = []
+    for e in eintraege:
+        dauer = int(e.get("duration") or 0)
+        gesperrt = e.get("availability") in ("subscriber_only", "premium_only", "needs_auth")
+        if e.get("id") and dauer >= mindestens and not gesperrt:
+            videos.append({"id": e["id"], "titel": e.get("title") or e["id"], "dauer": dauer})
+    return info.get("channel") or info.get("title") or url, videos
+
+
+def beide_leser(url, mindestens, abgebrochen=lambda: False):
+    namen, videos, teile = [], {}, []
+    for art, leser in (("yt-dlp", lambda: mit_ytdlp(url, mindestens)),
+                       ("eigener Leser", lambda: kanal_videos(url, mindestens, abgebrochen))):
+        try:
+            name, gefunden = leser()
+        except Exception as problem:
+            teile.append("%s: Fehler %s" % (art, " ".join(str(problem).split())[:200]))
+            continue
+        namen.append(name)
+        teile.append("%s: %d" % (art, len(gefunden)))
+        for video in gefunden:
+            videos.setdefault(video["id"], video)
+    BERICHT[url] = "%s | zusammen: %d | %s" % (namen[0] if namen else url, len(videos), " | ".join(teile))
+    print(BERICHT[url])
+    if not namen:
+        raise RuntimeError(" | ".join(teile))
+    return namen[0], list(videos.values())
+
+
+youtube = types.SimpleNamespace(kanal_videos=beide_leser, beschreibung=beschreibung)
+
+
+def alte_anzahl():
+    try:
+        with open(os.path.join(speicher.ordner, "liste.json.gz"), "rb") as datei:
+            return len(json.loads(gzip.decompress(datei.read()))["filme"])
+    except (OSError, ValueError, KeyError):
+        return 0
 
 
 def kanal_liste():
@@ -592,6 +665,7 @@ def main():
     key = os.environ.get("TMDB_KEY", "").strip()
     if not key:
         sys.exit("FEHLER: Das Secret TMDB_KEY fehlt (Settings, Secrets and variables, Actions)")
+    ytdlp_holen()
     kanaele = kanal_liste()
     filme, fehler, tmdb_ok = bauen(kanaele, kanaele, key, MINDESTENS, True,
                                    lambda prozent, text: print("%3d %%  %s" % (prozent, text)),
@@ -600,6 +674,12 @@ def main():
         sys.exit("FEHLER: YouTube hat nichts geliefert, die alte Liste bleibt")
     if not tmdb_ok:
         sys.exit("FEHLER: TMDB nicht erreichbar oder Schluessel falsch, die alte Liste bleibt")
+    vorher = alte_anzahl()
+    if len(filme) * 10 < vorher * 7:
+        sys.exit("FEHLER: nur %d statt %d Filme, die alte Liste bleibt" % (len(filme), vorher))
+    with open(os.path.join(speicher.ordner, "bericht.txt"), "w", encoding="utf-8") as datei:
+        datei.write("Filme: %d\n" % len(filme))
+        datei.write("".join("%s\n%s\n" % (url, BERICHT.get(url, "nicht gelesen")) for url in kanaele))
     roh = speicher.lesen("videos.json", {})
     namen = {url: roh[url]["name"] if url in roh else url.rsplit("/", 1)[-1] for url in kanaele}
     inhalt = json.dumps({"stand": time.time(), "kanaele": namen, "filme": filme}, ensure_ascii=False)
