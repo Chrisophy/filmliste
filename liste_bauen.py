@@ -6,17 +6,17 @@ import gzip
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import types
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
+LAND = "DE"
 MINDESTENS = 60 * 60
 START_KANAELE = [
     "https://www.youtube.com/channel/UCMo_16a109pQo75cZOtNObg",
@@ -54,47 +54,125 @@ class speicher:
     def protokoll(text):
         print("Hinweis: " + text)
 
-ADRESSE = "https://www.youtube.com/youtubei/v1/%s?prettyPrint=false"
-VERSION = "2.20261201.01.00"
-AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36"
-REITER_VIDEOS = "EgZ2aWRlb3PyBgQKAjoA"
-KARTEN = ("videoRenderer", "gridVideoRenderer", "lockupViewModel")
+
+class ApiFehler(Exception):
+    def __init__(self, code, grund, text):
+        super().__init__("%s %s: %s" % (code, grund, text))
+        self.code, self.grund = code, grund
 
 
-def anfrage(endpunkt, daten, versuche=3):
-    koerper = dict(daten, context={"client": {"clientName": "WEB", "clientVersion": VERSION,
-                                              "hl": "de", "gl": "DE"}})
-    kopf = {"Content-Type": "application/json", "User-Agent": AGENT, "Accept-Language": "de-DE,de;q=0.9",
-            "Origin": "https://www.youtube.com", "X-YouTube-Client-Name": "1",
-            "X-YouTube-Client-Version": VERSION}
-    for versuch in range(versuche):
+BERICHT, BESCHREIBUNGEN = {}, {}
+
+
+def api(pfad, **werte):
+    adresse = "https://www.googleapis.com/youtube/v3/%s?%s" % (pfad, urllib.parse.urlencode(werte))
+    for versuch in range(4):
+        bitte = urllib.request.Request(adresse, headers={"X-Goog-Api-Key": os.environ["YOUTUBE_KEY"].strip()})
         try:
-            bitte = urllib.request.Request(ADRESSE % endpunkt, json.dumps(koerper).encode("utf-8"), kopf)
-            with urllib.request.urlopen(bitte, timeout=20) as antwort:
+            with urllib.request.urlopen(bitte, timeout=30) as antwort:
                 return json.loads(antwort.read().decode("utf-8"))
-        except (OSError, ValueError):
-            if versuch == versuche - 1:
+        except urllib.error.HTTPError as problem:
+            if problem.code >= 500 and versuch < 3:
+                time.sleep(2 + versuch * 3)
+                continue
+            try:
+                fehler = json.loads(problem.read().decode("utf-8"))["error"]
+                grund = (fehler.get("errors") or [{}])[0].get("reason", "")
+                text = re.sub(r"<[^>]+>", "", fehler.get("message", ""))[:200]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                grund, text = "", ""
+            raise ApiFehler(problem.code, grund, text) from None
+        except OSError:
+            if versuch == 3:
                 raise
-            time.sleep(1 + versuch)
+            time.sleep(2 + versuch * 3)
 
 
-def finde(knoten, namen):
-    if isinstance(knoten, dict):
-        for schluessel, wert in knoten.items():
-            if schluessel in namen:
-                yield schluessel, wert
-            else:
-                yield from finde(wert, namen)
-    elif isinstance(knoten, list):
-        for wert in knoten:
-            yield from finde(wert, namen)
+def dauer_lesen(text):
+    treffer = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", text or "")
+    if not treffer:
+        return 0
+    tage, stunden, minuten, sekunden = (int(wert or 0) for wert in treffer.groups())
+    return tage * 86400 + stunden * 3600 + minuten * 60 + sekunden
 
 
-def erster(knoten, name):
-    for _, wert in finde(knoten, (name,)):
-        return wert
-    return None
+def hier_erlaubt(einzelheiten):
+    sperre = einzelheiten.get("regionRestriction") or {}
+    if "allowed" in sperre:
+        return LAND in sperre["allowed"]
+    return LAND not in sperre.get("blocked", [])
 
+
+def kanal_finden(url):
+    ende = url.rstrip("/").rsplit("/", 1)[-1]
+    if "/channel/" in url:
+        suche = {"id": ende}
+    elif "/user/" in url:
+        suche = {"forUsername": urllib.parse.unquote(ende)}
+    else:
+        suche = {"forHandle": "@" + urllib.parse.unquote(ende).lstrip("@")}
+    funde = api("channels", part="snippet,contentDetails", **suche).get("items") or []
+    if not funde:
+        raise RuntimeError("Kanal nicht gefunden")
+    return funde[0]
+
+
+def playlist(nummer):
+    ids, seite = [], ""
+    while True:
+        werte = {"part": "contentDetails", "playlistId": nummer, "maxResults": 50}
+        if seite:
+            werte["pageToken"] = seite
+        daten = api("playlistItems", **werte)
+        ids += [e["contentDetails"]["videoId"] for e in daten.get("items", [])]
+        seite = daten.get("nextPageToken")
+        if not seite:
+            return list(dict.fromkeys(ids))
+
+
+def nur_mitglieder(nummer):
+    try:
+        return set(playlist("UUMO" + nummer[2:]))
+    except ApiFehler as problem:
+        if problem.code == 404:
+            return set()
+        raise
+
+
+def kanal_videos(url, mindestens, abgebrochen=lambda: False):
+    kanal = kanal_finden(url)
+    name = kanal["snippet"]["title"]
+    alle = playlist(kanal["contentDetails"]["relatedPlaylists"]["uploads"])
+    gesperrt = nur_mitglieder(kanal["id"])
+    ids = [vid for vid in alle if vid not in gesperrt]
+    videos, lang, fremd = [], 0, 0
+    for start in range(0, len(ids), 50):
+        daten = api("videos", part="snippet,contentDetails", id=",".join(ids[start:start + 50]),
+                    hl="de", maxResults=50)
+        for eintrag in daten.get("items", []):
+            dauer = dauer_lesen(eintrag["contentDetails"].get("duration"))
+            if dauer < mindestens:
+                continue
+            lang += dauer >= MINDESTENS
+            if not hier_erlaubt(eintrag["contentDetails"]):
+                fremd += dauer >= MINDESTENS
+                continue
+            info = eintrag["snippet"]
+            deutsch = info.get("localized") or {}
+            titel = deutsch.get("title") or info.get("title") or eintrag["id"]
+            BESCHREIBUNGEN[eintrag["id"]] = deutsch.get("description") or info.get("description") or ""
+            videos.append({"id": eintrag["id"], "titel": titel, "dauer": dauer})
+    BERICHT[url] = "%s: %d Videos im Kanal, %d davon Filme (ab %d Minuten)" % (
+        name, len(alle), lang - fremd, MINDESTENS // 60)
+    if fremd:
+        BERICHT[url] += ", %d in Deutschland gesperrt" % fremd
+    if gesperrt:
+        BERICHT[url] += ", %d nur für Mitglieder" % len(gesperrt)
+    print(BERICHT[url])
+    return name, videos
+
+
+youtube = types.SimpleNamespace(kanal_videos=kanal_videos, beschreibung=BESCHREIBUNGEN.get)
 
 def normiere(eingabe):
     text = (eingabe or "").strip()
@@ -112,107 +190,6 @@ def normiere(eingabe):
     if not re.match(r"(@[^/]+|channel/UC[\w-]{22}|c/[^/]+|user/[^/]+)$", pfad):
         return ""
     return "https://www.youtube.com/" + pfad
-
-
-def kanal_id(url):
-    treffer = re.search(r"/channel/(UC[\w-]{22})", url)
-    if treffer:
-        return treffer.group(1)
-    ziel = url
-    for _ in range(3):
-        daten = anfrage("navigation/resolve_url", {"url": ziel})
-        punkt = daten.get("endpoint") or {}
-        gefunden = (punkt.get("browseEndpoint") or {}).get("browseId", "")
-        if gefunden.startswith("UC"):
-            return gefunden
-        ziel = (punkt.get("urlEndpoint") or {}).get("url")
-        if not ziel:
-            break
-    raise RuntimeError("Kanal nicht gefunden")
-
-
-def sekunden(text):
-    if not isinstance(text, str) or not re.fullmatch(r"(\d{1,2}:)?\d{1,2}:\d{2}", text.strip()):
-        return 0
-    wert = 0
-    for teil in text.strip().split(":"):
-        wert = wert * 60 + int(teil)
-    return wert
-
-
-def nur_mitglieder(karte):
-    roh = json.dumps(karte)
-    return "MEMBERS_ONLY" in roh or "SPONSORS_ONLY" in roh
-
-
-def aus_karte(art, karte):
-    if nur_mitglieder(karte):
-        return None
-    if art == "lockupViewModel":
-        if karte.get("contentType") not in (None, "LOCKUP_CONTENT_TYPE_VIDEO"):
-            return None
-        vid = karte.get("contentId", "")
-        kopf = erster(karte.get("metadata"), "lockupMetadataViewModel") or {}
-        titel = (kopf.get("title") or {}).get("content", "")
-        dauer = 0
-        for _, text in finde(karte.get("contentImage"), ("text",)):
-            dauer = sekunden(text)
-            if dauer:
-                break
-    else:
-        vid = karte.get("videoId", "")
-        feld = karte.get("title") or {}
-        titel = feld.get("simpleText") or "".join(t.get("text", "") for t in feld.get("runs", []))
-        dauer = sekunden((karte.get("lengthText") or {}).get("simpleText"))
-    if not re.fullmatch(r"[\w-]{11}", vid):
-        return None
-    return {"id": vid, "titel": titel or vid, "dauer": dauer}
-
-
-def naechste_seite(daten):
-    for _, element in finde(daten, ("continuationItemRenderer", "continuationItemViewModel")):
-        for _, befehl in finde(element, ("continuationCommand",)):
-            innen = befehl if befehl.get("token") else erster(befehl, "continuationCommand")
-            if innen and innen.get("token"):
-                return innen["token"]
-    return None
-
-
-def kanal_videos(url, mindestens, abgebrochen=lambda: False):
-    nummer = kanal_id(url)
-    daten = anfrage("browse", {"browseId": nummer, "params": REITER_VIDEOS})
-    kopf = erster(daten, "channelMetadataRenderer") or {}
-    name = kopf.get("title") or url.rsplit("/", 1)[-1]
-    videos, gesehen = [], set()
-    for _ in range(400):
-        neu = 0
-        for art, karte in finde(daten, KARTEN):
-            video = aus_karte(art, karte)
-            if video and video["id"] not in gesehen:
-                gesehen.add(video["id"])
-                neu += 1
-                if video["dauer"] >= mindestens:
-                    videos.append(video)
-        weiter = naechste_seite(daten)
-        if not weiter or not neu:
-            break
-        if abgebrochen():
-            raise InterruptedError()
-        daten = anfrage("browse", {"continuation": weiter})
-    if not gesehen:
-        raise RuntimeError("Keine Videos gelesen")
-    return name, videos
-
-
-def beschreibung(video_id):
-    daten = anfrage("next", {"videoId": video_id}, versuche=2)
-    info = erster(daten, "videoSecondaryInfoRenderer")
-    if info is None:
-        return None
-    text = (info.get("attributedDescription") or {}).get("content")
-    if text is None:
-        text = "".join(t.get("text", "") for t in (info.get("description") or {}).get("runs", []))
-    return text
 
 ROH_MINDESTENS = 30 * 60
 OHNE_GENRE = "Ohne Genre"
@@ -579,70 +556,24 @@ def bauen(alle, aktive, key, mindestens, mit_beschreibung, melde, abgebrochen):
     melde(99, "Liste speichern ...")
     return filme_bauen(gruppen, cache, beschreibungen), fehler, tmdb_ok
 
-BERICHT = {}
+
+def melden(zeilen):
+    ziel = os.environ.get("GITHUB_STEP_SUMMARY")
+    if ziel:
+        with open(ziel, "a", encoding="utf-8") as datei:
+            datei.write("\n\n".join(zeilen) + "\n")
 
 
-def ytdlp_holen():
-    try:
-        import yt_dlp
-        return
-    except ImportError:
-        pass
-    ziel = tempfile.mkdtemp()
-    try:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages",
-                        "--target", ziel, "yt-dlp"], check=True, timeout=600)
-        sys.path.insert(0, ziel)
-    except (OSError, subprocess.SubprocessError) as problem:
-        print("Hinweis: yt-dlp nicht installiert: %s" % problem)
-
-
-def mit_ytdlp(url, mindestens):
-    import yt_dlp
-    optionen = {"quiet": True, "no_warnings": True, "extract_flat": True,
-                "extractor_args": {"youtube": {"lang": ["de"]}}}
-    with yt_dlp.YoutubeDL(optionen) as ydl:
-        info = ydl.extract_info(url + "/videos", download=False)
-    eintraege = list(info.get("entries") or [])
-    if not eintraege:
-        raise RuntimeError("Keine Videos gelesen")
-    videos = []
-    for e in eintraege:
-        dauer = int(e.get("duration") or 0)
-        gesperrt = e.get("availability") in ("subscriber_only", "premium_only", "needs_auth")
-        if e.get("id") and dauer >= mindestens and not gesperrt:
-            videos.append({"id": e["id"], "titel": e.get("title") or e["id"], "dauer": dauer})
-    return info.get("channel") or info.get("title") or url, videos
-
-
-def beide_leser(url, mindestens, abgebrochen=lambda: False):
-    namen, videos, teile = [], {}, []
-    for art, leser in (("yt-dlp", lambda: mit_ytdlp(url, mindestens)),
-                       ("eigener Leser", lambda: kanal_videos(url, mindestens, abgebrochen))):
-        try:
-            name, gefunden = leser()
-        except Exception as problem:
-            teile.append("%s: Fehler %s" % (art, " ".join(str(problem).split())[:200]))
-            continue
-        namen.append(name)
-        teile.append("%s: %d" % (art, len(gefunden)))
-        for video in gefunden:
-            videos.setdefault(video["id"], video)
-    BERICHT[url] = "%s | zusammen: %d | %s" % (namen[0] if namen else url, len(videos), " | ".join(teile))
-    print(BERICHT[url])
-    if not namen:
-        raise RuntimeError(" | ".join(teile))
-    return namen[0], list(videos.values())
-
-
-youtube = types.SimpleNamespace(kanal_videos=beide_leser, beschreibung=beschreibung)
+def ende(text):
+    melden(["## Hat nicht geklappt", text])
+    sys.exit("FEHLER: " + text)
 
 
 def alte_anzahl():
     try:
         with open(os.path.join(speicher.ordner, "liste.json.gz"), "rb") as datei:
             return len(json.loads(gzip.decompress(datei.read()))["filme"])
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, EOFError):
         return 0
 
 
@@ -659,33 +590,48 @@ def kanal_liste():
     return list(dict.fromkeys(kanaele))
 
 
+def schluessel_pruefen():
+    for name in ("YOUTUBE_KEY", "TMDB_KEY"):
+        if not os.environ.get(name, "").strip():
+            ende("Das Secret %s fehlt. Anlegen unter Settings, Secrets and variables, Actions." % name)
+    try:
+        api("channels", part="id", id="UCGkHFrwE8KEuOHPVsIOskAg")
+    except ApiFehler as problem:
+        if problem.grund in ("quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded"):
+            ende("Das kostenlose Tageskontingent von YouTube ist aufgebraucht. Morgen läuft es wieder.")
+        if problem.grund == "accessNotConfigured":
+            ende("Die YouTube Data API v3 ist im Google-Projekt noch nicht eingeschaltet (Anleitung Schritt 1). "
+                 "Nach dem Einschalten ein paar Minuten warten.")
+        ende("YouTube nimmt den Schlüssel im Secret YOUTUBE_KEY nicht an (%s)." % problem)
+    except OSError as problem:
+        ende("YouTube ist gerade nicht erreichbar (%s), die alte Liste bleibt." % problem)
+
+
 def main():
     speicher.ordner = sys.argv[1] if len(sys.argv) > 1 else "daten"
     os.makedirs(speicher.ordner, exist_ok=True)
-    key = os.environ.get("TMDB_KEY", "").strip()
-    if not key:
-        sys.exit("FEHLER: Das Secret TMDB_KEY fehlt (Settings, Secrets and variables, Actions)")
-    ytdlp_holen()
+    schluessel_pruefen()
     kanaele = kanal_liste()
-    filme, fehler, tmdb_ok = bauen(kanaele, kanaele, key, MINDESTENS, True,
+    filme, fehler, tmdb_ok = bauen(kanaele, kanaele, os.environ["TMDB_KEY"].strip(), MINDESTENS, True,
                                    lambda prozent, text: print("%3d %%  %s" % (prozent, text)),
                                    lambda: False)
     if not filme or len(fehler) == len(kanaele):
-        sys.exit("FEHLER: YouTube hat nichts geliefert, die alte Liste bleibt")
+        ende("YouTube hat nichts geliefert, die alte Liste bleibt.")
     if not tmdb_ok:
-        sys.exit("FEHLER: TMDB nicht erreichbar oder Schluessel falsch, die alte Liste bleibt")
+        ende("TMDB ist nicht erreichbar oder das Secret TMDB_KEY ist falsch, die alte Liste bleibt.")
     vorher = alte_anzahl()
     if len(filme) * 10 < vorher * 7:
-        sys.exit("FEHLER: nur %d statt %d Filme, die alte Liste bleibt" % (len(filme), vorher))
+        ende("Nur %d statt %d Filme gefunden, die alte Liste bleibt." % (len(filme), vorher))
+    zeilen = [BERICHT.get(url, "%s: konnte nicht gelesen werden" % url) for url in kanaele]
     with open(os.path.join(speicher.ordner, "bericht.txt"), "w", encoding="utf-8") as datei:
-        datei.write("Filme: %d\n" % len(filme))
-        datei.write("".join("%s\n%s\n" % (url, BERICHT.get(url, "nicht gelesen")) for url in kanaele))
+        datei.write("Filme: %d\n%s\n" % (len(filme), "\n".join(zeilen)))
     roh = speicher.lesen("videos.json", {})
     namen = {url: roh[url]["name"] if url in roh else url.rsplit("/", 1)[-1] for url in kanaele}
     inhalt = json.dumps({"stand": time.time(), "kanaele": namen, "filme": filme}, ensure_ascii=False)
     with open(os.path.join(speicher.ordner, "liste.json.gz"), "wb") as datei:
         datei.write(gzip.compress(inhalt.encode("utf-8")))
-    print("Fertig: %d Filme, %d Kanaele nicht erreichbar" % (len(filme), len(fehler)))
+    melden(["## Fertig: %d Filme" % len(filme)] + zeilen)
+    print("Fertig: %d Filme, %d Kanäle nicht erreichbar" % (len(filme), len(fehler)))
 
 
 if __name__ == "__main__":
