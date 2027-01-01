@@ -1,12 +1,19 @@
 name: Filmliste bauen
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - liste_bauen.py
+      - kanaele.txt
+      - .github/workflows/liste.yml
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: filmliste
@@ -27,6 +34,7 @@ jobs:
 
       - name: Liste bauen
         env:
+          YOUTUBE_KEY: ${{ secrets.YOUTUBE_KEY }}
           TMDB_KEY: ${{ secrets.TMDB_KEY }}
           PYTHONUNBUFFERED: "1"
         run: python3 liste_bauen.py daten
@@ -42,3 +50,10 @@ jobs:
           git add .
           git commit -qm "Stand $(date -u +%F)"
           git push -qf "https://x-access-token:${ZUGANG}@github.com/${GITHUB_REPOSITORY}.git" daten
+
+      - name: Zeitplan wach halten
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/liste.yml/enable"
